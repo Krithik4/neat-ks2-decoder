@@ -1,15 +1,15 @@
+// Modified by Hyper Grey from MASIHA's Apache-2.0 release for a conditional positive clamp based on the membrane voltage bound.
 // The neuron datapath as one combinational module: one adder for the row add (v + w, the weight sign-extended) and
 // for the leak (v - (v >>> K1)), saturation at V_BITS bits, the fire bit of the leak cycle and the reset of a neuron
 // that fired; d is the next membrane, zero in reset.
-// In simulation it is the code at the end of this file. Under NEAT_SYNTH, for the shipped neurons (14-bit membranes,
-// threshold 256, leak shifts 4, 5 and 6), it is the same logic as a netlist of sky130 drive-1 cells: the ABC script of
-// LibreLane's default synthesis strategy (AREA 0) mapped the code onto a library of the drive-1 logic cells alone.
-// pipeline/cells/ holds the scripts that made these netlists and the SAT proof that each one computes the code below
-// for every input. Any other geometry falls back to the code.
+// The generator checks whether the positive clamp can be omitted for each neuron.
+// Hyper Grey uses the SKY130 full adder chain below for those neurons. The general
+// case retains the inherited dual-clamp SKY130 implementation and RTL fallback.
 module neat_nrn #(
   parameter integer K1     = 4,      // leak shift
   parameter integer V_BITS = 14,     // membrane width
-  parameter integer TH_LOG = 8       // firing threshold 2^TH_LOG
+  parameter integer TH_LOG = 8,      // firing threshold 2^TH_LOG
+  parameter integer OMIT_POS_CLAMP = 0   // generator proof plus the unique-row protocol
 )(
   input  wire [V_BITS-1:0] v,        // the membrane
   input  wire [7:0]        wr,       // the weight of the selected row (ROM column)
@@ -20,7 +20,32 @@ module neat_nrn #(
   output wire [V_BITS-1:0] d,        // the next membrane
   output wire              fire
 );
+  genvar column;
   generate
+    if (OMIT_POS_CLAMP) begin : g_lower_clamp_only
+      wire [7:0] w8 = bias_q ? wb : wr;
+      wire signed [V_BITS-1:0] dec = $signed(v) >>> K1;
+      wire [V_BITS-1:0] operand = leak ? ~dec : {{(V_BITS-8){w8[7]}}, w8};
+      wire [V_BITS-1:0] sum;
+`ifdef NEAT_SYNTH
+      // The same 14-bit sum serves weight, bias and leak updates. Keep the
+      // carry local to adjacent bits. The response to overflow is below.
+      wire [V_BITS:0] carry;
+      assign carry[0] = leak;
+      for (column = 0; column < V_BITS; column = column + 1) begin : g_sum
+        sky130_fd_sc_hd__fa_1 u_add (.A(v[column]), .B(operand[column]), .CIN(carry[column]),
+          .COUT(carry[column+1]), .SUM(sum[column]));
+      end
+`else
+      assign sum = v + operand + {{(V_BITS-1){1'b0}}, leak};
+`endif
+      // A leak moves v toward zero. For a row add, two negative
+      // operands wrapping to a positive result are the only overflow.
+      wire clamp_negative = !leak && v[V_BITS-1] && w8[7] && !sum[V_BITS-1];
+      assign fire = leak && !sum[V_BITS-1] && (|sum[V_BITS-2:TH_LOG]);
+      assign d = reset || fire ? {V_BITS{1'b0}} :
+                 clamp_negative ? {1'b1, {(V_BITS-1){1'b0}}} : sum;
+    end else
 `ifdef NEAT_SYNTH
     if (V_BITS == 14 && TH_LOG == 8 && K1 == 4) begin : g_k4   // 135 cells
       wire n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15, n16, n17, n18, n19, n20, n21, n22,
