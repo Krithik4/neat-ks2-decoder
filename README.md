@@ -1,80 +1,190 @@
-# KS² · Two-bank hybrid with hold-safe clock gating
+# KS² — Timing-Closed Two-Bank Neural Decoder
 
-**NEAT Open Hardware Challenge | SkyWater 130 nm | mean test R² 0.7756 at 7.47 µW (our measurement)**
+**NEAT Open Hardware Challenge | SkyWater 130 nm | 3 × 80 SNN + two 20-wide filter banks**
 
-This decoder estimates finger velocity every 4 ms from the events on 96 electrodes. The same circuit serves the three
-recordings. Each session loads its input projections, spiking biases and output weights through the configuration port.
-The per-axis affine constants are in `submission.json`.
+Our submission is a complete neural decoding system that combines a spiking neural network, two directional filter banks, a joint velocity readout, and a reproducible training-to-RTL pipeline. Our goal was to achieve high decoding accuracy while meeting the physical design constraints of the challenge. We focused on making the architecture timing-safe, incorporating hardware activity into training, and making the filter-bank width configurable.
 
-## What we took, and what we changed
+We built on Hyper Grey's directional readout architecture and earlier community designs (see [Attribution and license](#attribution-and-license)).
 
-The network and most of the circuit are Hyper Grey's *Three-bank directional readout*
-([fe948f3](https://github.com/Pulkit-10-0/hyper-grey-neat/tree/fe948f3140da8b928bf40ca221fbdccd735f38a3), Apache-2.0).
-That work builds on Akshobhya's 3×80 SNN, smallwave's SNN-FB, J.d'Arc's GamAM-MLP and MASIHA's releases, all
-Apache-2.0. Their files keep their notices. We changed three things.
+The resulting decoder achieves a mean test R² of **0.7756 at 7.473 µW**, with positive setup and hold slack and zero reported DRC violations in our local run of the official flow.
 
-1. **A circuit that passes the challenge flow.** The original circuit has no accepted layout (the organisers'
-   evaluation of Hyper Grey's two three-bank entries, 2026-12-20). On our machine it failed hold timing at the fast
-   corner. Every hold margin and retry of the flow failed the same way. The cause
-   was the configuration rows of the filter banks. One clock gate drove a whole 80-bit row (`u_icg_row`), and the
-   row's flip-flops sit across the die, so its clock net was long and late (worst hold −0.79 ns after routing). Hold
-   repair before routing cannot see this. Each row now has one gate per lane quad (16 flip-flops that sit together).
-   Hyper Grey's two-level write gating (`u_icg_wr`, then the stager, row and word gates) is kept. A version with
-   one-level row gates removed the long nets, but then failed at −0.26 ns. The rows launched one gate level earlier
-   than the registers they feed (`u_icg_core`, then `u_icg_ain`), and both sides need the same depth. The change is in
-   `rtl/neat_fb.v` (marked `KS^2`). The network is unchanged, and the outputs are bit-identical. The layout is
-   accepted at 20 % utilisation with hold margin 0.3: worst hold slack +0.065 ns (max_ff), setup +114 ns, DRC 0,
-   262 971 cells.
-2. **A spike-rate penalty in the SNN training**, carried over from our first entry: `--spk_pen 0.005 --spk_target 2` in
-   `snn_train.py` and `warm_grid8.py`. It penalises hidden spikes per bin above 2 per member, for power. The full
-   pipeline gives a test R² of 0.7756; the original recipe, retrained on our machine, gives 0.7748. Our seed screens
-   put this difference within seed noise, so we do not claim it as an accuracy gain.
-3. **The projection width as a parameter** (`FB_P` in `hybrid_gen.py`, `NEAT_FB_P` in the RTL). It is set to 20 here,
-   as in the original.
+## Results at a glance
 
-## Results (our machine; the official flow, one layout, three sessions)
+| Metric | Our result |
+|---|---:|
+| Mean test R² | **0.7756** |
+| Mean power | **7.473 µW** |
+| Worst post-route hold slack | **+0.065 ns** |
+| Worst setup slack | +114 ns |
+| DRC violations | 0 |
+| Cell count | 262,971 |
+| Target clock period | 200 ns |
+| Target utilization | 20% |
+| Real-time processing | Met in every measured bin |
 
-| session | R² | x | y | power µW | leakage µW |
-|---|---|---|---|---|---|
-| indy_20160622_01 | 0.8283 | 0.8343 | 0.8222 | 8.640 | 1.185 |
-| indy_20160630_01 | 0.6984 | 0.6105 | 0.7862 | 6.892 | 1.184 |
-| indy_20170131_02 | 0.8001 | 0.8075 | 0.7928 | 6.887 | 1.187 |
-| **mean** | **0.7756** | | | **7.473** | |
+These are our local measurements using the official challenge flow, not an independently confirmed organizer evaluation of this submission.
 
-Power is from `flow/measure.sh` on 5 000 test bins, with real time met in every bin. Two retrains with
-`evaluate/regenerate.sh` give identical files.
+## Decoder architecture
 
-## Where the power goes (session 622, 8.64 µW)
+Our decoder estimates two-axis finger velocity every 4 ms from events recorded on 96 electrodes. It combines three 80-neuron spiking network members with two independently trained filter banks, each with a projection width of 20. A joint readout combines their features into velocity predictions.
 
-| part | µW |
-|---|---|
-| spiking network | 2.72 (neuron registers and logic 0.78, neuron clock trees 0.43, adders 0.29, ROM 0.20) |
-| filter bank A | 1.94 |
-| filter bank B | 1.97 |
-| clock delay buffers from latency balancing (317) | 0.79 |
-| wire, hold, slew and fan-out buffers | ~1.1 |
+```mermaid
+flowchart LR
+    I[96 electrode inputs] --> S[3 x 80 spiking network]
+    I --> A[Filter bank A]
+    I --> B[Filter bank B]
+    S --> R[Joint readout]
+    A --> R
+    B --> R
+    R --> O[X and Y velocity]
+```
 
-The second filter bank is what separates this design from the one-bank hybrids at about 5 µW. It costs about 2 µW,
-and the read-out loses 0.0034 R² without it.
+One circuit serves all three recording sessions. Session-specific input projections, spiking biases and output weights are loaded through the configuration port. The per-axis affine constants are stored in `submission.json`. The implementation uses hardwired weights and flip-flops rather than SRAM.
 
-## What we learned
+## Design and engineering improvements
 
-- Hold failures that survive every margin come from structure. Look at which clock net is late. A gate whose
-  flip-flops are spread across the die makes one, and hold repair before routing cannot fix it.
-- Launch and capture registers need the same depth of clock gates. Flattening only one side moves the hold
-  problem rather than removing it.
-- Clock-tree synthesis balances every clock latency to the deepest gated branch. Three levels of nested gates cost
-  317 delay buffers, 0.6–0.8 µW. One level everywhere cuts them to 200.
+### 1. Fixing post-route hold timing through clock-gate restructuring
 
-## Reproduction
+Getting the complete decoder through physical design was our biggest engineering challenge.
+
+**The problem.** Our starting three-bank directional readout failed hold timing at the fast corner in local runs. Repeated flow retries and changes to the hold margin did not resolve the failure. The organizers' December 20 evaluation of Hyper Grey's two three-bank entries also did not produce an accepted layout, according to the original submission notes.
+
+We traced our failure to the filter-bank configuration registers in `rtl/neat_fb.v`. Each configuration row used one integrated clock gate (`u_icg_row`) to drive 80 flip-flops. Those registers were spread across the die, creating a long clock net with excessive insertion delay. The resulting worst post-route hold slack was −0.79 ns. Pre-route hold repair did not resolve the routing-dependent clock imbalance.
+
+**Our solution.** Instead of clocking an entire row with a single gate, we divide each row into five groups of four projection lanes. Each group contains 16 flip-flops and receives its own clock gate. This reduces the physical span and load of each gated clock net while retaining the original configuration behavior.
+
+We also preserve the two-level write-gating hierarchy. An intermediate implementation with one-level row gating removed the long row nets but still failed hold timing: the configuration registers and the downstream registers were now at different clock-gate depths. Keeping the write gate above the smaller row gates restores the matching two-level hierarchy of the launch and capture paths.
+
+```mermaid
+flowchart TD
+    subgraph Before[Original configuration row]
+        W1[Write clock gate] --> G1[Single row gate]
+        G1 --> F1[80 flip-flops across die]
+    end
+    subgraph After[KS2 configuration row]
+        W2[Write clock gate] --> Q1[Quad gate 0]
+        W2 --> Q2[Quad gate 1]
+        W2 --> Q3[Quad gate 2]
+        W2 --> Q4[Quad gate 3]
+        W2 --> Q5[Quad gate 4]
+        Q1 --> F2[16 flip-flops]
+        Q2 --> F3[16 flip-flops]
+        Q3 --> F4[16 flip-flops]
+        Q4 --> F5[16 flip-flops]
+        Q5 --> F6[16 flip-flops]
+    end
+```
+
+**What changed in timing:**
+
+| Configuration | Worst hold slack | Outcome |
+|---|---:|---|
+| Original whole-row clock gating | −0.790 ns | Fail |
+| Intermediate one-level row gating | −0.260 ns | Fail |
+| **Per-quad gating with preserved hierarchy** | **+0.065 ns** | **Pass** |
+
+The final implementation improves worst hold slack by **0.855 ns** relative to our original run. At 20% utilization and a hold margin of 0.3, the layout passes locally with positive setup and hold slack and zero DRC violations. The clock-gating change preserves bit-identical outputs for the same network parameters; it does not change the decoder's mathematical operation.
+
+The implementation is marked `KS^2` in [`rtl/neat_fb.v`](rtl/neat_fb.v).
+
+### 2. Hardware-aware training through a spike-rate penalty
+
+We carried over a training improvement from our first KS² submission: penalizing excessive hidden-neuron activity. Spikes trigger hardware activity, so we wanted the training objective to account for activity rather than optimize prediction accuracy alone.
+
+Our training recipe uses:
+
+```text
+--spk_pen 0.005 --spk_target 2
+```
+
+This penalizes hidden spike activity above two spikes per bin per member. The penalty is incorporated into initial SNN training and subsequent refinement in [`pipeline/snn_train.py`](pipeline/snn_train.py) and [`pipeline/warm_grid8.py`](pipeline/warm_grid8.py).
+
+| Training recipe | Mean test R² |
+|---|---:|
+| Original recipe, retrained locally | 0.7748 |
+| KS² recipe | 0.7756 |
+
+The difference is within the seed variation observed in our experiments, so we do not claim a statistically established accuracy improvement. The penalty is intended to discourage switching activity; we do not have an isolated post-route power comparison establishing its individual power benefit in this submission.
+
+### 3. Parameterizing filter-bank projection width
+
+We exposed the filter-bank projection width as a parameter (`FB_P` in [`pipeline/hybrid_gen.py`](pipeline/hybrid_gen.py), `NEAT_FB_P` in the RTL). This makes it easier to explore different model widths and their accuracy, area and power trade-offs without manually rewriting the architecture.
+
+The submitted configuration retains the original width of 20. This is a design-space exploration improvement, not a claimed performance gain for the current configuration.
+
+## Evaluation across all three sessions
+
+We evaluated one physical layout across the three recording sessions using their respective configuration data.
+
+| Session | Mean R² | X R² | Y R² | Power (µW) | Leakage (µW) |
+|---|---:|---:|---:|---:|---:|
+| `indy_20160622_01` | 0.8283 | 0.8343 | 0.8222 | 8.640 | 1.185 |
+| `indy_20160630_01` | 0.6984 | 0.6105 | 0.7862 | 6.892 | 1.184 |
+| `indy_20170131_02` | 0.8001 | 0.8075 | 0.7928 | 6.887 | 1.187 |
+| **Mean** | **0.7756** | | | **7.473** | |
+
+Power was measured using the challenge's `flow/measure.sh` over 5,000 test bins, with real-time processing met in every bin. Two retrains using `evaluate/regenerate.sh` produced identical files in our environment.
+
+### Accuracy versus power
+
+Our two-bank configuration prioritizes decoding accuracy over the lower power of one-bank hybrids operating at around 5 µW. In our experiments, removing it reduces readout R² by 0.0034 while saving approximately 2 µW. We retained both banks in this submission to prioritize accuracy.
+
+For the highest-power session (`indy_20160622_01`), our approximate power breakdown is:
+
+| Component | Power (µW) |
+|---|---:|
+| Spiking network | 2.72 |
+| Filter bank A | 1.94 |
+| Filter bank B | 1.97 |
+| Clock latency-balancing buffers (317) | 0.79 |
+| Wire, hold, slew and fan-out buffers | ~1.1 |
+
+The breakdown is approximate, rather than an exact reconciliation of the measured 8.640 µW total.
+
+## What we learned from physical design
+
+The most useful lesson was that a persistent timing failure cannot always be solved by increasing a repair margin. In this design, the physical distribution of registers and the structure of the gated clock tree were the underlying issues.
+
+Our experiments also showed why removing clock-gate levels indiscriminately can be counterproductive: reducing the depth on only one side of a timing path introduced a new clock imbalance. At the same time, deeply nested gating has a power cost. Our three-level clock hierarchy required 317 latency-balancing buffers, consuming approximately 0.6–0.8 µW. An experimental one-level hierarchy reduced that count to 200, suggesting a useful direction for future optimization rather than a feature of the submitted design.
+
+## Reproducing the submission
+
+The repository includes the training and RTL generation pipeline, generated session configurations and the decoder RTL. Python with PyTorch and NumPy is required.
+
+From the repository root:
 
 ```sh
 NEAT_PYTHON=/path/to/python3 pipeline/run_pipeline.sh all /path/to/data/sandbox
 ```
 
-It takes about 23 minutes on one CPU thread. Training is deterministic on CPU: one thread and the AVX2 settings of
-`run_pipeline.sh`.
+To run the stages separately:
 
-## Licence
+```sh
+pipeline/run_pipeline.sh train /path/to/data/sandbox
+pipeline/run_pipeline.sh generate indy_20160622_01
+pipeline/run_pipeline.sh generate indy_20160630_01
+pipeline/run_pipeline.sh generate indy_20170131_02
+```
 
-Apache-2.0 (`LICENSE`), as the work it builds on.
+Training and generation take approximately 23 minutes on one CPU thread in our environment. The pipeline uses fixed seeds, single-threaded CPU execution and AVX2 settings to improve reproducibility. Identical regeneration was observed locally; results across different processor families are not guaranteed to be bit-identical. The training pipeline specifies training and validation data for fitting, not the test block.
+
+Use the [official challenge repository](https://github.com/neat-symposium/neat-open-hardware-challenge) for the external evaluation and physical design flow.
+
+| Path | Purpose |
+|---|---|
+| `submission.json` | Submission configuration, RTL list and session affine constants |
+| `rtl/neat_decoder.v` | Top-level decoder |
+| `rtl/neat_fb.v` | Filter banks and our clock-gating changes |
+| `rtl/neat_snn.v`, `rtl/neat_neuron.v` | Spiking network implementation |
+| `rtl/gen/` | Generated session-specific configuration files |
+| `pipeline/` | Training, fitting and RTL generation |
+
+## Attribution and license
+
+This submission builds on [Hyper Grey's Three-bank directional readout](https://github.com/Pulkit-10-0/hyper-grey-neat/tree/fe948f3140da8b928bf40ca221fbdccd735f38a3) (commit `fe948f3`), which in turn builds on Akshobhya's 3×80 SNN, smallwave's SNN-FB, J.d'Arc's GamAM-MLP and MASIHA's releases. These works are licensed under Apache-2.0, and their source notices are retained.
+
+Our original changes to this foundation are the hold-safe configuration clock-gating structure, the spike-rate training penalty and the configurable projection width described above.
+
+**Team KS²:** Krithik Sama and Kanishk Sama.
+
+Licensed under [Apache-2.0](LICENSE).
